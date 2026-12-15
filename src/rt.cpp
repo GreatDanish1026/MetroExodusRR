@@ -46,22 +46,35 @@ namespace {
 
 enum PassId { kGiPrep, kGiTrace, kGiShade, kGiTemporal, kGiMips, kGiGapFix, kGiBlur, kComposite, kReflTrace, kRtAfter, kPassCount };
 
+// The game builds every ray-traced lighting quality's shaders at start-up; the GI passes come in
+// one permutation per quality (Normal/High/Ultra: same bindings, different undersampling), so each
+// pass is known by all of them. The first id is the Ultra one the probe found. Other passes
+// (hit shading, composite) also change with the game's quality preset, in permutations the game
+// only builds when chosen: Ray Reconstruction doesn't need them (guides come from gi-prep then).
+constexpr int kMaxIds = 4;
 struct PassInfo {
-    uint32_t cs;
+    uint32_t cs[kMaxIds];
     const char* name;  // also the cb dump file name
     bool skippable;    // offered as "skip" in the overlay
 };
 const PassInfo kPasses[kPassCount] = {
-    {0xa48f6785, "gi-prep", false},          {0xb425d82a, "gi-trace", false},
-    {0x1fce2042, "gi-hit-shading", false},   {0xb83925ed, "gi-temporal", true},
-    {0x648ac480, "gi-mips", true},           {0x1e664fee, "gi-gapfix", true},
-    {0x66e47af2, "gi-spatial-blur", true},   {0x56190203, "rt-composite", false},
-    {0x57d4ae57, "reflection-trace", false}, {0x576e2cf3, "rt-after-composite", false},
+    {{0xa48f6785, 0xbc90d963, 0x52409cbc}, "gi-prep", false},
+    {{0xb425d82a, 0xbf4f2068, 0xba92da12}, "gi-trace", false},
+    {{0x1fce2042, 0xf15bcdb9, 0x6798b29f}, "gi-hit-shading", false},
+    {{0xb83925ed, 0x12f42301, 0x46c87fd4}, "gi-temporal", true},
+    {{0x648ac480}, "gi-mips", true},
+    {{0x1e664fee}, "gi-gapfix", true},
+    {{0x66e47af2, 0xc76fd19d, 0x5f23c6b0, 0x63951c80}, "gi-spatial-blur", true},
+    {{0x56190203}, "rt-composite", false},
+    {{0x57d4ae57}, "reflection-trace", false},
+    {{0x576e2cf3}, "rt-after-composite", false},
 };
 
 int PassFromCs(uint32_t cs) {
+    if (!cs) return -1;
     for (int i = 0; i < kPassCount; ++i)
-        if (kPasses[i].cs == cs) return i;
+        for (uint32_t id : kPasses[i].cs)
+            if (id == cs) return i;
     return -1;
 }
 
@@ -85,6 +98,7 @@ struct Slot {
 };
 struct BindingMap {
     std::vector<Slot> slots;
+    uint32_t cs = 0;  // the permutation dispatched
     uint64_t frame = 0;
     uint32_t dispatches = 0;  // this frame
     uint32_t gx = 0, gy = 0, gz = 0;
@@ -93,6 +107,7 @@ struct BindingMap {
 std::mutex g_mapMutex;  // g_maps, g_state, g_seenPass, g_views, g_tracked
 BindingMap g_maps[kPassCount];
 bool g_seenPass[kPassCount] = {};
+std::set<uint32_t> g_seenCs;  // permutations whose binding map was logged
 std::unordered_map<uint64_t, resource_usage> g_state;  // last barrier target of resources in a map
 std::set<uint64_t> g_tracked;                          // resources whose barriers are followed
 std::unordered_map<uint64_t, resource_view> g_uavs;    // our UAVs (history clear, centre pass)
@@ -170,7 +185,7 @@ resource Find(const BindingMap& m, const char* reg) {
 std::string Desc(resource r) { return DescribeNative(reinterpret_cast<void*>(r.handle)); }
 
 void LogMap(int pass, const BindingMap& m) {
-    std::string s = Format("pass %s (cs%08x) dispatch %u x %u x %u:", kPasses[pass].name, kPasses[pass].cs, m.gx, m.gy, m.gz);
+    std::string s = Format("pass %s (cs%08x) dispatch %u x %u x %u:", kPasses[pass].name, m.cs, m.gx, m.gy, m.gz);
     Log("%s", s.c_str());
     for (const Slot& sl : m.slots) Log("    %-4s %s", sl.reg, Desc(sl.res).c_str());
 }
@@ -408,6 +423,7 @@ rt::Guides g_guides = {};
 bool g_guidesValid = false;
 std::atomic<uint64_t> g_guideRuns{0};
 std::string g_guideError;
+const struct GuideSource* g_guideSource = nullptr;  // where the last guides were made (logged on change)
 
 void GuideFail(const std::string& why) {
     if (g_guideError != why) Log("RR guides not made: %s", why.c_str());
@@ -438,7 +454,9 @@ bool EnsureGuideTextures(device* dev, uint32_t w, uint32_t h) {
     for (int i = 0; i < 3; ++i) {
         const resource_desc d(w, h, 1, 1, format::r16g16b16a16_float, 1, memory_heap::default_,
                               resource_usage::unordered_access | resource_usage::shader_resource);
-        if (!dev->create_resource(d, nullptr, resource_usage::shader_resource, &g_guideTex[i]) ||
+        // Kept in the non-pixel SRV state: legal on the compute queue (gi-prep) as well as on
+        // graphics (composite), and what NGX reads its inputs in.
+        if (!dev->create_resource(d, nullptr, resource_usage::shader_resource_non_pixel, &g_guideTex[i]) ||
             !dev->create_resource_view(g_guideTex[i], resource_usage::unordered_access,
                                        resource_view_desc(format::r16g16b16a16_float), &g_guideUav[i]))
             return false;
@@ -450,10 +468,19 @@ bool EnsureGuideTextures(device* dev, uint32_t w, uint32_t h) {
 
 bool IsSrvState(resource_usage u) { return (static_cast<uint32_t>(u) & static_cast<uint32_t>(resource_usage::shader_resource_non_pixel)) != 0; }
 
-// At the RT composite dispatch: the G-buffer and depth are bound as its t2/t3/t4/t8, and its root
-// CBV holds the camera (registers 7-9 world->view 3x4, 10-12 view->world rotation, 13-16 projection
-// with jitter in [0][2]/[1][2]; column vectors).
-bool RunGuides(command_list* cl, const ListState& st, const BindingMap& m) {
+// Where a pass has the G-buffer (RT0 albedo, RT1 normals, RT2 gloss/F0), depth and the camera.
+// The camera block in its root CBV: base+0..2 world->view 3x4, base+3..5 view->world rotation,
+// base+6..9 projection with jitter in [0][2]/[1][2]; column vectors.
+struct GuideSource {
+    const char *rt0, *rt1, *rt2, *depth;
+    uint32_t cameraReg;
+};
+// RT composite (graphics queue): only in the Ultra/preset permutation the probe found.
+const GuideSource kFromComposite = {"t2", "t3", "t4", "t8", 7};
+// gi-prep (async compute queue): every preset, same frame's G-buffer and camera (FINDINGS 1.0.1).
+const GuideSource kFromPrep = {"t1", "t2", "t3", "t4", 9};
+
+bool RunGuides(command_list* cl, const ListState& st, const BindingMap& m, const GuideSource& src) {
     device* dev = cl->get_device();
     if (!g_guidePipe.handle && !g_guideFailed) {
         descriptor_range srv = {};
@@ -480,16 +507,16 @@ bool RunGuides(command_list* cl, const ListState& st, const BindingMap& m) {
         }
     }
     if (!g_guidePipe.handle) return false;
-    const resource g0 = Find(m, "t2"), g1 = Find(m, "t3"), g2 = Find(m, "t4"), depth = Find(m, "t8");
-    if (!g0.handle || !g1.handle || !g2.handle || !depth.handle) return GuideFail("composite bindings missing"), false;
+    const resource g0 = Find(m, src.rt0), g1 = Find(m, src.rt1), g2 = Find(m, src.rt2), depth = Find(m, src.depth);
+    if (!g0.handle || !g1.handle || !g2.handle || !depth.handle) return GuideFail("G-buffer bindings missing"), false;
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         const resource_usage s[4] = {StateOf(g0), StateOf(g1), StateOf(g2), StateOf(depth)};
         for (int i = 0; i < 4; ++i)
             if (!IsSrvState(s[i])) return GuideFail(Format("G-buffer state %x", static_cast<unsigned>(s[i]))), false;
     }
-    float c[40];  // registers 7..16
-    if (!ReadCb(dev, st, 1, 7 * 16, c, 40)) return GuideFail("couldn't read the composite's constants"), false;
+    float c[40];  // the 10 camera registers
+    if (!ReadCb(dev, st, 1, src.cameraReg * 16, c, 40)) return GuideFail("couldn't read the camera constants"), false;
     const resource_desc gd = dev->get_resource_desc(g0);
     const uint32_t w = gd.texture.width, h = gd.texture.height;
     if (!EnsureGuideTextures(dev, w, h)) return GuideFail("couldn't create the guide textures"), false;
@@ -498,13 +525,18 @@ bool RunGuides(command_list* cl, const ListState& st, const BindingMap& m) {
     for (const resource_view& v : srvs)
         if (!v.handle) return GuideFail("G-buffer views"), false;
 
-    const float* A = c;       // world -> view, rows 7-9 (xyz rotation, w translation)
-    const float* R = c + 12;  // view -> world rotation, rows 10-12
-    const float* P = c + 24;  // projection, rows 13-16
+    const float* A = c;       // world -> view, rows base+0..2 (xyz rotation, w translation)
+    const float* R = c + 12;  // view -> world rotation, rows base+3..5
+    const float* P = c + 24;  // projection, rows base+6..9
+    // Projection rows are (sx 0 jx 0) (0 sy jy 0) (0 0 a b) (0 0 1 0): a cheap check that the
+    // camera block is where expected in this permutation.
+    if (!(P[0] > 0) || !(P[5] > 0) || std::fabs(P[14] - 1.0f) > 1e-3f || P[15] != 0)
+        return GuideFail("camera constants not where expected"), false;
     float pc[16] = {R[0], R[1], R[2], 0, R[4], R[5], R[6], 0, R[8], R[9], R[10], 0,
                     1.0f / P[0], 1.0f / P[5], 1.0f / w, 1.0f / h};
 
-    const resource_usage from[3] = {resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource};
+    const resource_usage srvState = resource_usage::shader_resource_non_pixel;
+    const resource_usage from[3] = {srvState, srvState, srvState};
     const resource_usage to[3] = {resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access};
     cl->barrier(3, g_guideTex, from, to);
     cl->bind_pipeline(pipeline_stage::all_compute, g_guidePipe);
@@ -544,8 +576,10 @@ bool RunGuides(command_list* cl, const ListState& st, const BindingMap& m) {
         g_guides = gd2;
         g_guidesValid = true;
     }
-    if (g_guideRuns++ == 0) {
-        Log("RR guides made (first time): %ux%u, P00 %.4f P11 %.4f, camera at %.2f %.2f %.2f", w, h, P[0], P[5], R[3], R[7], R[11]);
+    if (g_guideRuns++ == 0 || g_guideSource != &src) {
+        Log("RR guides made at %s: %ux%u, P00 %.4f P11 %.4f, camera at %.2f %.2f %.2f", &src == &kFromPrep ? "gi-prep" : "rt-composite", w,
+            h, P[0], P[5], R[3], R[7], R[11]);
+        g_guideSource = &src;
     }
     g_guideError.clear();
     return true;
@@ -650,23 +684,30 @@ bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
 
     BindingMap m;
     m.slots = Resolve(dev, st);
+    m.cs = st.cs;
     m.frame = PresentCount();
     m.gx = x, m.gy = y, m.gz = z;
-    bool first = false;
+    bool first = false, compositeRecent = false;
     {
         std::lock_guard<std::mutex> lock(g_mapMutex);
         BindingMap& old = g_maps[pass];
         m.dispatches = old.frame == m.frame ? old.dispatches + 1 : 1;
         for (const Slot& s : m.slots) g_tracked.insert(s.res.handle);
-        first = !g_seenPass[pass];
+        first = g_seenCs.insert(st.cs).second;  // each permutation logged once (quality changes)
         g_seenPass[pass] = true;
         old = m;
+        compositeRecent = g_seenPass[kComposite] && m.frame - g_maps[kComposite].frame <= 2;
     }
     const bool dump = g_dumpPending[pass].exchange(false);
     if (first || dump) LogMap(pass, m);
     if (dump) DumpConstants(dev, pass, st);
 
-    if (pass == kComposite && g_rrWanted.load()) RunGuides(cl, st, m);
+    // Guides at the composite where its permutation is known (as in 1.0.0), else at gi-prep, which
+    // runs earlier in the same frame with the same G-buffer and camera in every preset.
+    if (g_rrWanted.load()) {
+        if (pass == kComposite) RunGuides(cl, st, m, kFromComposite);
+        else if (pass == kGiPrep && !compositeRecent) RunGuides(cl, st, m, kFromPrep);
+    }
     if (pass == kGiTemporal && ResetCountOn() && RunCountReset(cl, st, m)) ++g_actions;
     if (pass == kGiTemporal && ClearHistoryOn()) {
         // History = inputs of the temporal pass that the final blur wrote last frame.
@@ -1104,7 +1145,7 @@ void DrawAdvanced() {
             seen = g_seenPass[i];
         }
         const uint64_t age = PresentCount() - m.frame;
-        ImGui::BulletText("%s (cs%08x): %s", kPasses[i].name, kPasses[i].cs,
+        ImGui::BulletText("%s (cs%08x): %s", kPasses[i].name, seen ? m.cs : kPasses[i].cs[0],
                           !seen ? "never" : age <= 2 ? Format("active, %u dispatch(es)", m.dispatches).c_str() : "not this frame");
     }
     ImGui::Separator();

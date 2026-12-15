@@ -1,4 +1,4 @@
-# MetroExodusRR 1.0.0
+# MetroExodusRR 1.0.1
 
 ReShade add-on for **Metro Exodus Enhanced Edition** (4A Engine, DirectX 12) that replaces the
 game's DLSS Super Resolution with **NVIDIA DLSS Ray Reconstruction**: one AI model denoises the
@@ -6,7 +6,8 @@ game's ray-traced global illumination and reflections and upscales, in place of 
 denoiser and DLSS. The game ships DLSS 2 but no Ray Reconstruction.
 
 Needs an NVIDIA RTX graphics card, ReShade 6.8 or later with add-on support, and **DLSS** selected
-in the game's options (any DLSS quality mode).
+in the game's options (any DLSS quality mode). Works with every quality preset and every ray-traced
+lighting setting (Normal, High, Ultra).
 
 ## What it does
 
@@ -45,7 +46,16 @@ Reconstruction 310.9.16 runtime (`nvngx_dlssd.dll`), signed by NVIDIA; its licen
 `MetroExodusRR.log` next to the exe.
 
 Tested with the Steam version at 3840x2160 (DLSS Balanced, 2224x1248) on an NVIDIA RTX 5080 with
-RenoDX HDR.
+RenoDX HDR, at the Ultra, High and Extreme presets and every ray-traced lighting setting.
+
+## Changes
+
+- **1.0.1**: Ray Reconstruction now works at every quality preset and ray-traced lighting
+  setting; 1.0.0 only ran at the Ultra preset. The add-on recognised only the Ultra versions
+  of the game's ray-tracing shaders. It now knows all the lighting-quality versions, and takes
+  Ray Reconstruction's G-buffer inputs from an earlier pass when the preset changes the
+  composite shader.
+- **1.0.0**: first release.
 
 ## Build
 
@@ -62,6 +72,7 @@ statically and looks up the driver's functions through `GetProcAddress`, which t
 the frame's ray-tracing passes (inline RayQuery in compute shaders), the GI denoiser chain and why
 it is capped rather than cleared (the frame count lives in the low bits of a depth texture, the GI
 is stored divided by a brightness factor), the G-buffer layout and the camera in the composite
-pass's constants, and the measurements behind each choice. `Debug=1` under `[MetroExodusRR]` in
+and GI preparation passes' constants, the shader versions per preset and lighting quality, and the
+measurements behind each choice. `Debug=1` under `[MetroExodusRR]` in
 `ReShade.ini` turns on the F10 frame capture / F11 dump hotkeys and saves the game's compute shaders
 for disassembly.

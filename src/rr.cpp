@@ -113,7 +113,7 @@ bool Evaluate(void* commandList, const void* gameParams) {
     std::lock_guard<std::mutex> lock(g_mutex);
 
     rt::Guides g = {};
-    if (!rt::LatestGuides(&g)) return Fail("no guides yet (RT composite pass not seen)");
+    if (!rt::LatestGuides(&g)) return Fail("no guides yet (G-buffer pass not seen: is ray tracing on?)");
     if (g.seq == g_lastSeq) return Fail("guides not refreshed this frame: game's DLSS used");
 
     ID3D12Resource* color = Res(gp, NVSDK_NGX_Parameter_Color);

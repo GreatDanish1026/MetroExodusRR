@@ -291,3 +291,42 @@ Next (0.0.2): live experiments in the overlay — skip passes 2-4, dump/patch cs
 constants to find the history weight — and decode the G-buffer channels (albedo, roughness,
 metalness) for RR's guides. Then 0.1.0: create the RR feature (dlssd) on the game's NGX and
 evaluate it instead of SR.
+
+## 1.0.1 (2026-12-08): RR only at the Ultra preset (GitHub issue 1)
+
+Report: RR works only with the game's Ultra preset; at High or Extreme the status stays "no
+guides yet (RT composite pass not seen)". Their log (1.0.0): gi-prep, gi-trace, gi-temporal,
+gi-mips, gi-gapfix and gi-spatial-blur all matched; **gi-hit-shading and rt-composite never did**.
+Passes were matched by one bytecode hash each (the Ultra permutation found by the probe), and the
+guides were only made at the composite, so RR never started.
+
+From the 145 compute shaders dumped by the probe (analysis/dis, structural diff):
+- The game builds **every RT-quality permutation at start-up** (created, never dispatched at
+  Ultra). Each GI pass has two near-identical siblings with identical binding tables:
+  gi-prep a48f6785 / bc90d963 / 52409cbc, gi-trace b425d82a / bf4f2068 / ba92da12 (one traces
+  every other pixel in x and y with a per-frame offset from cb reg 4 = undersampling),
+  gi-hit-shading 1fce2042 / f15bcdb9 / 6798b29f, gi-temporal b83925ed / 12f42301 / 46c87fd4,
+  gi-spatial-blur 66e47af2 / c76fd19d / 5f23c6b0 / 63951c80. gi-mips and gi-gapfix have one.
+- The composite (and hit shading) also change with the **overall preset**, in permutations the
+  game only builds when that preset is chosen: not in the dump, so their hashes are unknown.
+- gi-prep binds the same G-buffer as the composite (t1 RT0, t2 RT1 normals, t3 RT2, t4 depth =
+  composite t2/t3/t4/t8) and its root CBV (param 1) holds the **same camera block two registers
+  later**: world->view 9-11, view->world 12-14, projection 15-18 (cb dumps compared value by value).
+
+Fix: every pass matches all its permutations; the guides are made at gi-prep (async compute
+queue, L7) whenever the composite hasn't been seen in the last 2 presents, else at the composite
+as in 1.0.0. Guide textures now rest in the non-pixel SRV state (PIXEL_SHADER_RESOURCE isn't legal
+on a compute list). The projection row pattern (0 0 1 0) is checked before using the camera block.
+Tested 2026-12-15 (user, 4K output, 2224x1248 render, DLSS Quality):
+- Ultra preset, RT lighting Ultra -> High -> Normal: every new permutation matched on the switch
+  (High: gi-prep/trace/hit-shading dispatched 70x78 = half the pixels; Normal 70x39 = a quarter;
+  temporal and blur stay full res). Composite stayed cs56190203, guides at the composite; RR ran
+  ~13,600 frames with no failures.
+- High preset: composite and hit shading not recognised (new permutations, not logged), guides
+  at gi-prep for the whole session, RR ~16,300 frames, no failures; user: picture looked clean.
+- Extreme preset: same as High, RR ~5,500 frames, no failures.
+- Only the usual one-frame "G-buffer state 0" / "guides not refreshed" right after the game
+  recreates DLSS (resolution/mode change), as in 1.0.0.
+- Not asked: picture quality at RT lighting Normal/High (undersampled GI, 3 frames of history).
+- Preset changes take a while: the game builds that preset's shader permutations on the change
+  (fresh install = empty driver shader cache).
